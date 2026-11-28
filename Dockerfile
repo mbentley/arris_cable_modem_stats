@@ -57,7 +57,8 @@ ENV log_level=info \
 
 COPY src/requirements.txt /src/requirements.txt
 WORKDIR /src
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+  pip install -r requirements.txt
 COPY src/ /src
 
 # If you want to use a config.ini, this overrides all ENV vars
