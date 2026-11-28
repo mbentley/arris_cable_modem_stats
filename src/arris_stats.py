@@ -16,6 +16,8 @@ import configparser
 import urllib3
 import requests
 import json
+from requests.adapters import HTTPAdapter
+from urllib3.util.ssl_ import create_urllib3_context
 
 # To add a new modem, add the model below
 # Create a new file src/arris_stats_themodel.py and a parse_html_themodel.py function
@@ -30,6 +32,25 @@ modems_supported = [
     'sb6183',
     't25'
 ]
+
+
+class ModemTLSAdapter(HTTPAdapter):
+    """ Allow the legacy TLS used by Arris modems (RSA key exchange ciphers, 1024 bit cert)
+        Modern Python/urllib3 no longer offer these by default; only the modem session uses this adapter """
+
+    def init_poolmanager(self, *args, **kwargs):
+        context = create_urllib3_context(ciphers='DEFAULT:@SECLEVEL=1')
+        # urllib3 performs hostname matching itself when verifying; required so modem_verify_ssl=False can set CERT_NONE
+        context.check_hostname = False
+        kwargs['ssl_context'] = context
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def get_modem_session():
+    """ Create a requests session for talking to the modem """
+    session = requests.Session()
+    session.mount('https://', ModemTLSAdapter())
+    return session
 
 
 def main():
@@ -50,7 +71,7 @@ def main():
 
     # SB8200 requires authentication on Comcast now
     token = None
-    session = requests.Session()
+    session = get_modem_session()
 
     first = True
     while True:
@@ -79,7 +100,7 @@ def main():
             if config['clear_auth_token_on_html_error']:
                 logging.info('clear_auth_token_on_html_error is true, clearing credential token')
                 token = None
-                session = requests.Session()
+                session = get_modem_session()
             continue
 
         # Get the function reference from the config dict

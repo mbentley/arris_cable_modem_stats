@@ -1,12 +1,8 @@
-# start from upstream buildkit image & upgrade all packages
-FROM python:3.8-alpine AS upstream
-
-RUN apk --no-cache upgrade --purge
-
-# copy over the contents into a new image and add my customizations
-FROM scratch
-COPY --from=upstream / /
+# rebased/repackaged base image that only updates existing packages
+FROM mbentley/alpine:latest
 LABEL maintainer="Matt Bentley <mbentley@mbentley.net>"
+
+RUN apk --no-cache add python3
 
 ENV log_level=info \
   destination=influxdb \
@@ -57,8 +53,11 @@ ENV log_level=info \
 
 COPY src/requirements.txt /src/requirements.txt
 WORKDIR /src
-RUN --mount=type=cache,target=/root/.cache/pip \
-  pip install -r requirements.txt
+RUN --mount=from=ghcr.io/astral-sh/uv,source=/uv,target=/bin/uv \
+  --mount=type=cache,target=/root/.cache/uv \
+  uv venv /opt/venv &&\
+  uv pip install --python /opt/venv --link-mode copy -r requirements.txt
+ENV PATH="/opt/venv/bin:${PATH}"
 COPY src/ /src
 
 # If you want to use a config.ini, this overrides all ENV vars

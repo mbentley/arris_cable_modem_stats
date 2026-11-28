@@ -6,7 +6,7 @@
 # pylint: disable=line-too-long
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from influxdb import InfluxDBClient
 from influxdb.exceptions import InfluxDBClientError, InfluxDBServerError
 
@@ -26,7 +26,7 @@ def send_to_influx(stats, config):
     )
 
     series = []
-    current_time = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+    current_time = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     for stats_down in stats['downstream']:
         record = {
