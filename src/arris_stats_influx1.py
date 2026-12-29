@@ -6,6 +6,7 @@
 # pylint: disable=line-too-long
 
 import logging
+import requests
 from datetime import datetime, timezone
 from influxdb import InfluxDBClient
 from influxdb.exceptions import InfluxDBClientError, InfluxDBServerError
@@ -23,6 +24,7 @@ def send_to_influx(stats, config):
         config['influx_database'],
         config['influx_use_ssl'],
         config['influx_verify_ssl'],
+        timeout=config['http_timeout'],
     )
 
     series = []
@@ -66,7 +68,7 @@ def send_to_influx(stats, config):
 
     try:
         influx_client.write_points(series)
-    except (InfluxDBClientError, ConnectionError, InfluxDBServerError, ConnectionRefusedError) as exception:
+    except (InfluxDBClientError, ConnectionError, InfluxDBServerError, ConnectionRefusedError, requests.exceptions.RequestException) as exception:
 
         # If DB doesn't exist, try to create it
         if hasattr(exception, 'code') and exception.code == 404:

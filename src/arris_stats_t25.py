@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 def follow_redirect(session, config):
     def _follow_redirect(_url):
-        res = session.get(_url, verify=config['modem_verify_ssl'])
+        res = session.get(_url, verify=config['modem_verify_ssl'], timeout=config['http_timeout'])
         res.raise_for_status()
         soup = BeautifulSoup(res.content, 'html.parser')
         result = soup.find("meta", attrs={"http-equiv": "refresh"})
@@ -28,7 +28,7 @@ def get_token_t25(config, session):
     # a few hops to get to the login page :)
     login_url = follow_redirect(session, config)
     logging.info(f'Login page url: {login_url}')
-    login_page = session.post(login_url, verify=config['modem_verify_ssl'],
+    login_page = session.post(login_url, verify=config['modem_verify_ssl'], timeout=config['http_timeout'],
                               data={'username': config['modem_username'],
                                     'password': config['modem_password']})
     login_page.raise_for_status()

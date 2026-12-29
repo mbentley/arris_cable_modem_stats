@@ -10,7 +10,10 @@ import os
 import sys
 import time
 import base64
+import signal
 import logging
+import threading
+import faulthandler
 import argparse
 import configparser
 import urllib3
@@ -46,8 +49,43 @@ class ModemTLSAdapter(HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)
 
 
-def get_modem_session():
-    """ Create a requests session for talking to the modem """
+class Watchdog:
+    """ Last line of defense against hangs the request timeouts don't cover (e.g. a dead network path after a switch reboot)
+        While armed, if the polling cycle isn't finished within timeout seconds, dump all stack traces and exit
+        so the container restart policy can start a fresh process.  A timeout of 0 disables the watchdog """
+
+    def __init__(self, timeout):
+        self.timeout = timeout
+        self.deadline = None
+        if timeout > 0:
+            threading.Thread(target=self._run, name='watchdog', daemon=True).start()
+
+    def arm(self):
+        """ Start timing a polling cycle """
+        if self.timeout > 0:
+            self.deadline = time.monotonic() + self.timeout
+
+    def disarm(self):
+        """ Stop timing, call before any intentional sleep """
+        self.deadline = None
+
+    def _run(self):
+        while True:
+            time.sleep(5)
+            deadline = self.deadline
+            if deadline is not None and time.monotonic() > deadline:
+                # Write straight to stderr rather than via logging, in case the hung thread holds the logging lock
+                message = '%s CRITICAL Polling cycle did not finish within watchdog_timeout (%ss), assuming the process is hung.  Dumping stack traces and exiting\n' % (
+                    time.strftime('%Y-%m-%d %H:%M:%S'), self.timeout)
+                os.write(sys.stderr.fileno(), message.encode())
+                faulthandler.dump_traceback(all_threads=True)
+                os._exit(1)  # pylint: disable=protected-access
+
+
+def get_modem_session(session=None):
+    """ Create a requests session for talking to the modem, closing the old one if given """
+    if session:
+        session.close()
     session = requests.Session()
     session.mount('https://', ModemTLSAdapter())
     return session
@@ -62,8 +100,10 @@ def main():
 
     init_logger(args.log_level or config.get('log_level'))
 
+    # Allow dumping the stack of a running process with: kill -USR1 <pid>
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
+
     sleep_interval = int(config['sleep_interval'])
-    destination = config['destination']
 
     # Disable the SSL warnings if we're not verifying SSL
     if not config['modem_verify_ssl']:
@@ -72,63 +112,88 @@ def main():
     # SB8200 requires authentication on Comcast now
     token = None
     session = get_modem_session()
+    watchdog = Watchdog(config['watchdog_timeout'])
+    config['watchdog'] = watchdog
 
     first = True
     while True:
         if not first:
+            watchdog.disarm()
             logging.info('Sleeping for %s seconds', sleep_interval)
             sys.stdout.flush()
             time.sleep(sleep_interval)
         first = False
 
-        if config['modem_auth_required']:
-            while not token:
-                token_func = config['get_token_function'] or get_token
-                token = token_func(config, session)
-                if not token and config['exit_on_auth_error']:
-                    error_exit('Unable to authenticate with modem.  Exiting since exit_on_auth_error is True', config)
-                if not token:
-                    logging.info('Unable to obtain valid login session, sleeping for: %ss', sleep_interval)
-                    time.sleep(sleep_interval)
+        watchdog.arm()
+        try:
+            token, session = poll(config, token, session)
+        except Exception:  # pylint: disable=broad-except
+            # Never let an unexpected error (network, parsing, destination) kill or wedge the loop
+            logging.exception('Unexpected error during polling cycle, resetting modem session and retrying next interval')
+            token = None
+            session = get_modem_session(session)
 
-        # Get the HTML from the modem
-        html = get_html(config, token, session)
-        if not html:
-            if config['exit_on_html_error']:
-                error_exit('No HTML obtained from modem.  Exiting since exit_on_html_error is True', config)
-            logging.error('No HTML to parse, giving up until next interval')
-            if config['clear_auth_token_on_html_error']:
-                logging.info('clear_auth_token_on_html_error is true, clearing credential token')
-                token = None
-                session = get_modem_session()
-            continue
 
-        # Get the function reference from the config dict
-        parse_html_function = config['parse_html_function']
-        stats = parse_html_function(html)
+def poll(config, token, session):
+    """ Run one polling cycle: authenticate if needed, get the stats from the modem, send them to the destination
+        Returns the (possibly new) token and session """
+    sleep_interval = int(config['sleep_interval'])
+    destination = config['destination']
+    watchdog = config['watchdog']
 
-        if not stats or (not stats['upstream'] and not stats['downstream']):
-            logging.error(
-                'Failed to get any stats, giving up until next interval')
-            continue
+    if config['modem_auth_required']:
+        while not token:
+            token_func = config['get_token_function'] or get_token
+            token = token_func(config, session)
+            if not token and config['exit_on_auth_error']:
+                error_exit('Unable to authenticate with modem.  Exiting since exit_on_auth_error is True', config)
+            if not token:
+                logging.info('Unable to obtain valid login session, sleeping for: %ss', sleep_interval)
+                session = get_modem_session(session)
+                watchdog.disarm()
+                time.sleep(sleep_interval)
+                watchdog.arm()
 
-        # Where should 6we send the results?
-        if destination == 'influxdb' and config['influx_major_version'] == 1:
-            import arris_stats_influx1  # pylint: disable=import-outside-toplevel
-            arris_stats_influx1.send_to_influx(stats, config)
-        elif destination == 'influxdb' and config['influx_major_version'] == 2:
-            import arris_stats_influx2  # pylint: disable=import-outside-toplevel
-            arris_stats_influx2.send_to_influx(stats, config)
-        elif destination == 'timestream':
-            import arris_stats_aws_timestream  # pylint: disable=import-outside-toplevel
-            arris_stats_aws_timestream.send_to_aws_time_stream(stats, config)
-        elif destination == 'splunk':
-            import arris_stats_splunk  # pylint: disable=import-outside-toplevel
-            arris_stats_splunk.send_to_splunk(stats, config)
-        elif destination == 'stdout_json':
-            print(json.dumps(stats))
-        else:
-            error_exit('Destination %s not supported!  Aborting.' % destination, sleep=False)
+    # Get the HTML from the modem
+    html = get_html(config, token, session)
+    if not html:
+        if config['exit_on_html_error']:
+            error_exit('No HTML obtained from modem.  Exiting since exit_on_html_error is True', config)
+        logging.error('No HTML to parse, giving up until next interval')
+        if config['clear_auth_token_on_html_error']:
+            logging.info('clear_auth_token_on_html_error is true, clearing credential token')
+            token = None
+            session = get_modem_session(session)
+        return token, session
+
+    # Get the function reference from the config dict
+    parse_html_function = config['parse_html_function']
+    stats = parse_html_function(html)
+
+    if not stats or (not stats['upstream'] and not stats['downstream']):
+        logging.error(
+            'Failed to get any stats, giving up until next interval')
+        return token, session
+
+    # Where should we send the results?
+    if destination == 'influxdb' and config['influx_major_version'] == 1:
+        import arris_stats_influx1  # pylint: disable=import-outside-toplevel
+        arris_stats_influx1.send_to_influx(stats, config)
+    elif destination == 'influxdb' and config['influx_major_version'] == 2:
+        import arris_stats_influx2  # pylint: disable=import-outside-toplevel
+        arris_stats_influx2.send_to_influx(stats, config)
+    elif destination == 'timestream':
+        import arris_stats_aws_timestream  # pylint: disable=import-outside-toplevel
+        arris_stats_aws_timestream.send_to_aws_time_stream(stats, config)
+    elif destination == 'splunk':
+        import arris_stats_splunk  # pylint: disable=import-outside-toplevel
+        arris_stats_splunk.send_to_splunk(stats, config)
+    elif destination == 'stdout_json':
+        print(json.dumps(stats))
+    else:
+        error_exit('Destination %s not supported!  Aborting.' % destination, sleep=False)
+
+    return token, session
 
 
 def get_args():
@@ -160,6 +225,8 @@ def get_default_config():
         'exit_on_html_error': True,
         'clear_auth_token_on_html_error': True,
         'sleep_before_exit': True,
+        'http_timeout': 30,
+        'watchdog_timeout': 600,
 
         # Influx
         'influx_major_version': 1,
@@ -273,7 +340,7 @@ def get_token(config, session):
     # have to send as a get parameter with subsequent requests
     # Requests will automatically handle the session cookies
     try:
-        resp = session.get(auth_url, headers={'Authorization': 'Basic ' + auth_hash}, verify=verify_ssl)
+        resp = session.get(auth_url, headers={'Authorization': 'Basic ' + auth_hash}, verify=verify_ssl, timeout=config['http_timeout'])
         if resp.status_code != 200:
             logging.error('Error authenticating with %s', url)
             logging.error('Status code: %s', resp.status_code)
@@ -310,7 +377,7 @@ def get_html(config, token, session):
     logging.debug('Full url: %s', url)
 
     try:
-        resp = session.get(url, verify=verify_ssl)
+        resp = session.get(url, verify=verify_ssl, timeout=config['http_timeout'])
         if resp.status_code != 200:
             logging.error('Error retreiving html from %s', url)
             logging.error('Status code: %s', resp.status_code)
@@ -335,6 +402,8 @@ def get_html(config, token, session):
 def error_exit(message, config=None, sleep=True):
     """ Log error, sleep if needed, then exit 1 """
     logging.error(message)
+    if config and config.get('watchdog'):
+        config['watchdog'].disarm()
     if sleep and config and config['sleep_before_exit']:
         logging.info('Sleeping for %s seconds before exiting since sleep_before_exit is True', config['sleep_interval'])
         time.sleep(config['sleep_interval'])

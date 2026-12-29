@@ -2,7 +2,7 @@
 FROM mbentley/alpine:latest
 LABEL maintainer="Matt Bentley <mbentley@mbentley.net>"
 
-RUN apk --no-cache add python3
+RUN apk --no-cache add python3 tzdata
 
 ENV log_level=info \
   destination=influxdb \
@@ -17,6 +17,8 @@ ENV log_level=info \
   exit_on_html_error=True \
   clear_auth_token_on_html_error=True \
   sleep_before_exit=True \
+  http_timeout=30 \
+  watchdog_timeout=600 \
   \
   # Influx All versions
   influx_major_version=1 \

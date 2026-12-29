@@ -25,6 +25,7 @@ def send_to_influx(stats, config):
         org=config['influx_org'],
         bucket=config['influx_bucket'],
         verify_ssl=config['influx_verify_ssl'],
+        timeout=config['http_timeout'] * 1000,  # milliseconds
     )
 
     series = []

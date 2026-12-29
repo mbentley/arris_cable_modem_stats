@@ -11,6 +11,8 @@ exit_on_auth_error = True
 exit_on_html_error = True
 clear_auth_token_on_html_error = True
 sleep_before_exit = True
+http_timeout = 30
+watchdog_timeout = 600
 
 # Influx all versions
 influx_major_version = 1

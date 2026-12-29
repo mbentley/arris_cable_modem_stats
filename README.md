@@ -45,6 +45,8 @@ Run in a Docker container with the following (see other environment variables in
     --restart unless-stopped \
     arris_stats
 
+Log timestamps are in UTC by default; set `-e TZ=America/New_York` (or any other zone) to log in local time.  This only affects the logs, stats are always written with UTC timestamps.
+
 ## Run Locally
 
 - Install Python 3.8.x or later
@@ -97,6 +99,11 @@ Config settings can be provided by the config.ini file, or set as ENV variables.
     - This is useful if you don't want to exit, but do want to get a new session if/when getting the stats fails
 - ```sleep_before_exit = True```
     - If you want to sleep before exiting on errors, useful for Docker container when you have restart = always
+- ```http_timeout = 30```
+    - Seconds to wait when connecting to or reading from the modem and InfluxDB before giving up until the next interval.  Without it a connection that dies mid-request (e.g. a switch reboot) can hang forever
+- ```watchdog_timeout = 600```
+    - If a single polling cycle (auth, scrape, send) takes longer than this many seconds, dump stack traces to the log and exit so the container restart policy starts a fresh process.  Run the container with a restart policy such as ```unless-stopped```.  Set to ```0``` to disable
+    - The stack of a running process can also be dumped on demand with ```kill -USR1 <pid>``` (```docker kill -s USR1 <container>```)
 - Influx Settings
     - Global Influx settings
         - ```influx_major_version = 1``` Influx major version 1.x or 2.x
